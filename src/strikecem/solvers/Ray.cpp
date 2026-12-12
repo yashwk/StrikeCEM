@@ -317,66 +317,49 @@ SbrRayPath trace_sbr_path(
     const geom::Vec3d d1 = reflect_direction(initial_k, na);
     const auto e1 = reflect_electric_field(initial_e, na);
 
-    // Hop 0
-    path.hops.push_back({ia, ca, na, initial_k, d1, 0.0,
-                         std::exp(std::complex<double>(0.0, -k_wave * geom::dot(initial_k, ca - phase_ref))),
-                         e1});
+    const std::complex<double> phase0 =
+        std::exp(std::complex<double>(0.0, -k_wave * geom::dot(initial_k, ca - phase_ref)));
+    path.hops.push_back({ia, ca, na, initial_k, d1, 0.0, phase0, e1});
 
-    // Hop 1 (Second bounce)
-    const auto hit1 = ray_bvh(bvh, mesh, ca, d1, tmin, ia);
-    if (!hit1) return path;
-    const uint32_t ib = hit1->tri;
-    if (ib == ia) return path;
-    const geom::Vec3d nb = mesh.normals[ib];
-    if (!(geom::dot(nb, d1) < 0.0)) return path;
+    uint32_t cur_tri = ia;
+    geom::Vec3d cur_c = ca;
+    geom::Vec3d d_in = d1;
+    std::array<std::complex<double>, 3> e_cur = e1;
+    std::complex<double> accum_phase = phase0;
 
-    const auto& tb = mesh.triangles[ib];
-    const geom::Vec3d cb =
-        (mesh.vertices[tb[0]] + mesh.vertices[tb[1]] + mesh.vertices[tb[2]]) * (1.0 / 3.0);
-    const geom::Vec3d d2 = reflect_direction(d1, nb);
-    const auto e2 = reflect_electric_field(e1, nb);
-    const double seg1 = (cb - ca).length();
-    const auto phase1 = std::exp(std::complex<double>(0.0, -k_wave * geom::dot(d1, cb - ca)));
-    path.hops.push_back({ib, cb, nb, d1, d2, seg1, phase1, e2});
+    for (int bounce = 2; bounce <= max_bounces; ++bounce) {
+        const auto hit = ray_bvh(bvh, mesh, cur_c, d_in, tmin, cur_tri);
+        if (!hit) return path;
+        const uint32_t next_tri = hit->tri;
+        if (next_tri == cur_tri) return path;
+        const geom::Vec3d next_n = mesh.normals[next_tri];
+        if (!(geom::dot(next_n, d_in) < 0.0)) return path;
 
-    if (geom::dot(d2, obs_r) > 1.0 - 1e-9) {
-        const auto exit = ray_bvh(bvh, mesh, cb, obs_r, tmin, ib);
-        path.exit_occluded = (exit && exit->t < scene);
-        path.is_retroreflective = !path.exit_occluded;
-        if (path.is_retroreflective) {
-            path.total_phase = path.hops[0].phase_factor * phase1 *
-                std::exp(std::complex<double>(0.0, k_wave * geom::dot(obs_r, cb - phase_ref)));
-            return path;
-        }
-    }
+        const auto& tn = mesh.triangles[next_tri];
+        const geom::Vec3d next_c =
+            (mesh.vertices[tn[0]] + mesh.vertices[tn[1]] + mesh.vertices[tn[2]]) * (1.0 / 3.0);
+        const geom::Vec3d d_out = reflect_direction(d_in, next_n);
+        const auto e_out = reflect_electric_field(e_cur, next_n);
+        const double seg = (next_c - cur_c).length();
+        const auto hop_phase =
+            std::exp(std::complex<double>(0.0, -k_wave * geom::dot(d_in, next_c - cur_c)));
+        accum_phase *= hop_phase;
+        path.hops.push_back({next_tri, next_c, next_n, d_in, d_out, seg, hop_phase, e_out});
 
-    // Hop 2 (Third bounce)
-    if (max_bounces >= 3) {
-        const auto hit2 = ray_bvh(bvh, mesh, cb, d2, tmin, ib);
-        if (!hit2) return path;
-        const uint32_t ic = hit2->tri;
-        if (ic == ib) return path;
-        const geom::Vec3d nc = mesh.normals[ic];
-        if (!(geom::dot(nc, d2) < 0.0)) return path;
-
-        const auto& tc = mesh.triangles[ic];
-        const geom::Vec3d cc =
-            (mesh.vertices[tc[0]] + mesh.vertices[tc[1]] + mesh.vertices[tc[2]]) * (1.0 / 3.0);
-        const geom::Vec3d d3 = reflect_direction(d2, nc);
-        const auto e3 = reflect_electric_field(e2, nc);
-        const double seg2 = (cc - cb).length();
-        const auto phase2 = std::exp(std::complex<double>(0.0, -k_wave * geom::dot(d2, cc - cb)));
-        path.hops.push_back({ic, cc, nc, d2, d3, seg2, phase2, e3});
-
-        if (geom::dot(d3, obs_r) > 1.0 - 1e-9) {
-            const auto exit = ray_bvh(bvh, mesh, cc, obs_r, tmin, ic);
+        if (geom::dot(d_out, obs_r) > 1.0 - 1e-9) {
+            const auto exit = ray_bvh(bvh, mesh, next_c, obs_r, tmin, next_tri);
             path.exit_occluded = (exit && exit->t < scene);
             path.is_retroreflective = !path.exit_occluded;
             if (path.is_retroreflective) {
-                path.total_phase = path.hops[0].phase_factor * phase1 * phase2 *
-                    std::exp(std::complex<double>(0.0, k_wave * geom::dot(obs_r, cc - phase_ref)));
+                path.total_phase = accum_phase *
+                    std::exp(std::complex<double>(0.0, k_wave * geom::dot(obs_r, next_c - phase_ref)));
             }
+            return path;
         }
+        cur_tri = next_tri;
+        cur_c = next_c;
+        d_in = d_out;
+        e_cur = e_out;
     }
     return path;
 }

@@ -315,13 +315,13 @@ TEST(PoSolver, TwoBounceCudaSupported) {
 TEST(PoSolver, MaxBouncesValidated) {
     const Case c = load_case("valid_minimal.json");
     const auto plan = make_plan({10e9}, {{0.0, -90.0}}, {"HH"});
-    for (int bounces : {0, 4, 99}) {
+    for (int bounces : {0, 9, 99}) {
         const strikecem::GoOptions go{false, bounces};
         EXPECT_THROW(strikecem::solve_po(c.mesh, plan, c.rc.value, {}, go),
                      std::invalid_argument);
     }
-    const strikecem::GoOptions three{false, 3};
-    EXPECT_NO_THROW(strikecem::solve_po(c.mesh, plan, c.rc.value, {}, three));
+    const strikecem::GoOptions eight{false, 8};
+    EXPECT_NO_THROW(strikecem::solve_po(c.mesh, plan, c.rc.value, {}, eight));
 }
 
 TEST(PoSolver, PhaseReferencePreservesRcsMagnitude) {

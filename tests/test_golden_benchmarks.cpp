@@ -276,3 +276,36 @@ TEST(GoldenBenchmarks, NasaAlmondPtdCurvatureEnhancement) {
     const double enhancement = to_dbsm(res_full.samples[0].rcs_sqm) - to_dbsm(res_po.samples[0].rcs_sqm);
     EXPECT_GT(enhancement, 5.0) << "Curvature and PTD should lift smooth body return by > 5 dB";
 }
+
+TEST(GoldenBenchmarks, DihedralImpedanceAndHighBounceSbr) {
+    const double a = 0.5, b = 0.5;
+    const double freq = 10.0e9;
+    const auto mesh = make_canonical_dihedral(a, b, 16);
+    const auto rc = strikecem::load_config(std::string(SCEM_FIXTURE_DIR) + "/valid_minimal.json", SCEM_SCHEMA_PATH);
+
+    // 1. General N-bounce limit up to 6 bounces executes cleanly without error and matches 2-bounce on dihedral.
+    strikecem::GoOptions go_2b{true, 2};
+    strikecem::GoOptions go_6b{true, 6};
+    const auto plan_hh = make_single_plan(freq, 180.0, -45.0, "HH");
+    const auto res_2b = strikecem::solve_po(mesh, plan_hh, rc.value, {}, go_2b, {});
+    const auto res_6b = strikecem::solve_po(mesh, plan_hh, rc.value, {}, go_6b, {});
+    EXPECT_NEAR(res_2b.samples[0].rcs_sqm, res_6b.samples[0].rcs_sqm, 1e-6);
+
+    // 2. Complex SIBC surface impedance (non-PEC) attenuates dihedral retroreflection with polarization discrimination.
+    strikecem::MaterialModel imp_model;
+    imp_model.tag = "sibc";
+    imp_model.type = strikecem::WallType::Impedance;
+    imp_model.surface_impedance = {0.45, 0.25};
+
+    strikecem::MaterialOptions mat_opts;
+    mat_opts.enabled = true;
+    mat_opts.models = {imp_model};
+    mat_opts.facet_material_indices.assign(mesh.triangles.size(), 0);
+
+    const auto res_imp_hh = strikecem::solve_po(mesh, plan_hh, rc.value, {}, go_6b, mat_opts);
+    const auto plan_vv = make_single_plan(freq, 180.0, -45.0, "VV");
+    const auto res_imp_vv = strikecem::solve_po(mesh, plan_vv, rc.value, {}, go_6b, mat_opts);
+
+    EXPECT_GT(res_2b.samples[0].rcs_sqm, res_imp_hh.samples[0].rcs_sqm * 1.5);
+    EXPECT_GT(res_2b.samples[0].rcs_sqm, res_imp_vv.samples[0].rcs_sqm * 1.5);
+}

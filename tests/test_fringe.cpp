@@ -735,7 +735,7 @@ TEST(Go, CliInvalidRejected) {
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
-    EXPECT_EQ(cli_run("validate", write_go_config(dir, "a.csv", "csv", false, 4)), 2);
+    EXPECT_EQ(cli_run("validate", write_go_config(dir, "a.csv", "csv", false, 9)), 2);
     EXPECT_EQ(cli_run("validate", write_go_config(dir, "b.csv", "csv", false, 0)), 2);
     nlohmann::json bad = nlohmann::json::parse(std::ifstream(dir / "a.csv.json"));
     bad["solver"]["po_options"]["shadowing"] = "yes";

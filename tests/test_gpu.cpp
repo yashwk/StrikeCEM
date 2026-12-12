@@ -491,6 +491,33 @@ TEST(Gpu, CurvatureAndPtdCombinedMatchesCpu) {
     expect_close(gpu, cpu, 1e-9, 1e-12);
 }
 
+TEST(Gpu, TwoBounceImpedanceRamMatchesCpu) {
+    if (!strikecem::cuda::cuda_available()) GTEST_SKIP() << "no CUDA device; backend untested";
+    const auto c = load_case("valid_dihedral.json");
+    const auto mesh = make_test_dihedral(6);
+    const auto plan = make_plan({10e9}, {{180.0, -45.0}}, {"HH", "VV"});
+    const strikecem::GoOptions go{false, 6};
+
+    strikecem::MaterialModel ram;
+    ram.tag = "sibc_gpu";
+    ram.type = strikecem::WallType::Impedance;
+    ram.surface_impedance = {0.4, 0.2};
+    strikecem::MaterialOptions mat;
+    mat.enabled = true;
+    mat.models = {ram};
+    mat.facet_material_indices.assign(mesh.triangles.size(), 0);
+
+    nlohmann::json cpu_cfg = c.rc.value;
+    cpu_cfg["execution"]["accelerator"] = "cpu";
+    const auto cpu = strikecem::solve_po(mesh, plan, cpu_cfg, {}, go, mat);
+
+    nlohmann::json gpu_cfg = c.rc.value;
+    gpu_cfg["execution"]["accelerator"] = "cuda";
+    const auto gpu = strikecem::solve_po(mesh, plan, gpu_cfg, {}, go, mat);
+
+    expect_close(gpu, cpu, 1e-6, 1e-6);
+}
+
 #else
 
 TEST(Gpu, CudaDisabledStubRefuses) {

@@ -679,6 +679,78 @@ __device__ inline void dev_material_facet_field(
     }
 }
 
+template <typename ParamReal>
+__device__ inline void dev_eval_sbr_material(
+    const UnitParams<ParamReal>& p, uint32_t tri_idx, const uint32_t* mat_indices,
+    double cos_inc, uint8_t& out_wall, Cplx<double>& r_te, Cplx<double>& r_tm) {
+    out_wall = 0;
+    r_te = {-1.0, 0.0};
+    r_tm = {1.0, 0.0};
+    if (!p.has_materials || p.num_materials <= 0) return;
+    uint32_t midx = mat_indices ? mat_indices[tri_idx] : 0u;
+    if (midx >= static_cast<uint32_t>(p.num_materials)) return;
+    const GpuMaterialModel& mat = p.materials[midx];
+    out_wall = mat.wall_type;
+    if (out_wall == 0) return;
+    const double cos_i = (cos_inc < 0.0) ? 0.0 : ((cos_inc > 1.0) ? 1.0 : cos_inc);
+    const Cplx<double> eps_inc = {1.0, 0.0};
+    const Cplx<double> mu_inc = {1.0, 0.0};
+    if (out_wall == 1) {
+        dev_fresnel<double>(eps_inc, mu_inc, mat.eps_r, mat.mu_r, cos_i, r_te, r_tm);
+    } else if (out_wall == 2) {
+        dev_coated_pec_reflection<double>(eps_inc, mu_inc, mat.layers, mat.num_layers,
+                                          cos_i, static_cast<double>(p.lambda_m), r_te, r_tm);
+    } else if (out_wall == 3) {
+        dev_impedance_reflection<double>(mat.eta_s, cos_i, r_te, r_tm);
+    }
+}
+
+__device__ inline void dev_reflect_e_polarized_d(
+    const Cplx<double>* e_in, const double* n, const double* d_in, const double* d_out,
+    uint8_t wall_type, Cplx<double> r_te, Cplx<double> r_tm, Cplx<double>* e_out) {
+    if (wall_type == 0) {
+        Cplx<double> dot = {e_in[0].re * n[0] + e_in[1].re * n[1] + e_in[2].re * n[2],
+                            e_in[0].im * n[0] + e_in[1].im * n[1] + e_in[2].im * n[2]};
+        for (int i = 0; i < 3; ++i) {
+            e_out[i] = {2.0 * dot.re * n[i] - e_in[i].re,
+                        2.0 * dot.im * n[i] - e_in[i].im};
+        }
+        return;
+    }
+    double e_te[3] = {n[1] * d_in[2] - n[2] * d_in[1],
+                      n[2] * d_in[0] - n[0] * d_in[2],
+                      n[0] * d_in[1] - n[1] * d_in[0]};
+    double len_sq = e_te[0] * e_te[0] + e_te[1] * e_te[1] + e_te[2] * e_te[2];
+    if (len_sq <= 1e-24) {
+        double ax[3] = {(fabs(n[0]) <= fabs(n[1]) && fabs(n[0]) <= fabs(n[2])) ? 1.0 : 0.0,
+                        (fabs(n[1]) <= fabs(n[2]) && !(fabs(n[0]) <= fabs(n[1]) && fabs(n[0]) <= fabs(n[2]))) ? 1.0 : 0.0,
+                        0.0};
+        if (ax[0] == 0.0 && ax[1] == 0.0) ax[2] = 1.0;
+        e_te[0] = n[1] * ax[2] - n[2] * ax[1];
+        e_te[1] = n[2] * ax[0] - n[0] * ax[2];
+        e_te[2] = n[0] * ax[1] - n[1] * ax[0];
+        len_sq = e_te[0] * e_te[0] + e_te[1] * e_te[1] + e_te[2] * e_te[2];
+    }
+    const double inv_len = rsqrt(len_sq);
+    e_te[0] *= inv_len; e_te[1] *= inv_len; e_te[2] *= inv_len;
+    const double tm_inc[3] = {d_in[1] * e_te[2] - d_in[2] * e_te[1],
+                              d_in[2] * e_te[0] - d_in[0] * e_te[2],
+                              d_in[0] * e_te[1] - d_in[1] * e_te[0]};
+    const double tm_ref[3] = {d_out[1] * e_te[2] - d_out[2] * e_te[1],
+                              d_out[2] * e_te[0] - d_out[0] * e_te[2],
+                              d_out[0] * e_te[1] - d_out[1] * e_te[0]};
+    const Cplx<double> a_te = {e_in[0].re * e_te[0] + e_in[1].re * e_te[1] + e_in[2].re * e_te[2],
+                               e_in[0].im * e_te[0] + e_in[1].im * e_te[1] + e_in[2].im * e_te[2]};
+    const Cplx<double> a_tm = {e_in[0].re * tm_inc[0] + e_in[1].re * tm_inc[1] + e_in[2].re * tm_inc[2],
+                               e_in[0].im * tm_inc[0] + e_in[1].im * tm_inc[1] + e_in[2].im * tm_inc[2]};
+    const Cplx<double> ra_te = c_mul(r_te, a_te);
+    const Cplx<double> ra_tm = c_mul(r_tm, a_tm);
+    for (int i = 0; i < 3; ++i) {
+        e_out[i] = {ra_te.re * e_te[i] + ra_tm.re * tm_ref[i],
+                    ra_te.im * e_te[i] + ra_tm.im * tm_ref[i]};
+    }
+}
+
 // --- GPU Ray Tracing Device Functions ---
 
 __device__ inline bool gpu_slab_hit(const GpuBvhNode& node, const double* o,
@@ -823,6 +895,166 @@ __device__ inline bool gpu_ray_bvh(const GpuBvhNode* nodes, const uint32_t* orde
         }
     }
     return found;
+}
+
+template <typename AccumReal, typename ParamReal>
+__device__ inline void dev_trace_sbr_bounces(
+    const UnitParams<ParamReal>& p, const GpuBvhData& bvh_data,
+    const uint32_t* mat_indices, uint32_t ia,
+    double cx, double cy, double cz, double nx, double ny, double nz,
+    const double* mesh_centroids, const double* mesh_normals, const double* mesh_areas,
+    Cplx<AccumReal> sum[2][3]) {
+    if (mesh_centroids == nullptr || mesh_normals == nullptr || mesh_areas == nullptr) return;
+    const double dot_na_r = nx * static_cast<double>(p.rx) + ny * static_cast<double>(p.ry) +
+                            nz * static_cast<double>(p.rz);
+    if (!(dot_na_r > 0.0)) return;
+
+    const double kx = static_cast<double>(p.kx), ky = static_cast<double>(p.ky), kz = static_cast<double>(p.kz);
+    const double rx = static_cast<double>(p.rx), ry = static_cast<double>(p.ry), rz = static_cast<double>(p.rz);
+    const double kd = static_cast<double>(p.k);
+    const double eta_d = static_cast<double>(p.eta);
+    const double e0_d = static_cast<double>(p.e0);
+    const double s_vec[3] = {kx, ky, kz};
+    const double r_vec[3] = {rx, ry, rz};
+    const double na[3] = {nx, ny, nz};
+
+    const double s_dot_na = kx * nx + ky * ny + kz * nz;
+    double d_in[3] = {kx - 2.0 * s_dot_na * nx,
+                      ky - 2.0 * s_dot_na * ny,
+                      kz - 2.0 * s_dot_na * nz};
+
+    uint8_t wall_a = 0;
+    Cplx<double> rte_a{-1.0, 0.0}, rtm_a{1.0, 0.0};
+    dev_eval_sbr_material(p, ia, mat_indices, fabs(s_dot_na), wall_a, rte_a, rtm_a);
+
+    Cplx<double> ein_h[3] = {
+        {static_cast<double>(p.ehx) / e0_d, 0.0},
+        {static_cast<double>(p.ehy) / e0_d, 0.0},
+        {static_cast<double>(p.ehz) / e0_d, 0.0}
+    };
+    Cplx<double> ein_v[3] = {
+        {static_cast<double>(p.evx) / e0_d, 0.0},
+        {static_cast<double>(p.evy) / e0_d, 0.0},
+        {static_cast<double>(p.evz) / e0_d, 0.0}
+    };
+    Cplx<double> e_cur[2][3];
+    dev_reflect_e_polarized_d(ein_h, na, s_vec, d_in, wall_a, rte_a, rtm_a, e_cur[0]);
+    dev_reflect_e_polarized_d(ein_v, na, s_vec, d_in, wall_a, rte_a, rtm_a, e_cur[1]);
+
+    uint32_t cur_tri = ia;
+    double cur_c[3] = {cx, cy, cz};
+    double path_len = kx * cx + ky * cy + kz * cz;
+    const int max_b = (bvh_data.max_bounces > 8) ? 8 : bvh_data.max_bounces;
+
+    for (int bounce = 2; bounce <= max_b; ++bounce) {
+        double cur_w[3] = {cur_c[0] + bvh_data.phase_ref[0],
+                           cur_c[1] + bvh_data.phase_ref[1],
+                           cur_c[2] + bvh_data.phase_ref[2]};
+        uint32_t ib = 0;
+        double hit_t = 0.0;
+        if (!gpu_ray_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
+                         cur_w, d_in, bvh_data.t_min, cur_tri, ib, hit_t) ||
+            ib == cur_tri) {
+            break;
+        }
+        const double* nb_ptr = &mesh_normals[3 * ib];
+        const double dot_nb_d = nb_ptr[0] * d_in[0] + nb_ptr[1] * d_in[1] + nb_ptr[2] * d_in[2];
+        if (!(dot_nb_d < 0.0)) break;
+
+        const double* cb_ptr = &mesh_centroids[3 * ib];
+        const double area_b = mesh_areas[ib];
+        path_len += d_in[0] * (cb_ptr[0] - cur_c[0]) +
+                    d_in[1] * (cb_ptr[1] - cur_c[1]) +
+                    d_in[2] * (cb_ptr[2] - cur_c[2]);
+        const double d_next[3] = {d_in[0] - 2.0 * dot_nb_d * nb_ptr[0],
+                                  d_in[1] - 2.0 * dot_nb_d * nb_ptr[1],
+                                  d_in[2] - 2.0 * dot_nb_d * nb_ptr[2]};
+
+        uint8_t wall_b = 0;
+        Cplx<double> rte_b{-1.0, 0.0}, rtm_b{1.0, 0.0};
+        dev_eval_sbr_material(p, ib, mat_indices, fabs(dot_nb_d), wall_b, rte_b, rtm_b);
+
+        const double dot_exit = d_next[0] * rx + d_next[1] * ry + d_next[2] * rz;
+        if (dot_exit > 1.0 - 1e-9) {
+            double cb_w[3] = {cb_ptr[0] + bvh_data.phase_ref[0],
+                              cb_ptr[1] + bvh_data.phase_ref[1],
+                              cb_ptr[2] + bvh_data.phase_ref[2]};
+            if (!gpu_occluded_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
+                                  cb_w, r_vec, bvh_data.t_min, bvh_data.scene_limit, ib)) {
+                double sp, cp;
+                fsincos(-kd * path_len, &sp, &cp);
+                const Cplx<double> path_c = {cp, sp};
+                if (wall_b == 0) {
+                    const double r_dot_cb = rx * cb_ptr[0] + ry * cb_ptr[1] + rz * cb_ptr[2];
+                    double sr, cr;
+                    fsincos(kd * r_dot_cb, &sr, &cr);
+                    const Cplx<double> r_phase = {cr, sr};
+                    const Cplx<double> tot = c_mul(path_c, r_phase);
+                    const double k_eta_a = kd * eta_d / (4.0 * 3.14159265358979323846) * area_b;
+                    const Cplx<double> amp = {-k_eta_a * tot.im, k_eta_a * tot.re};
+                    for (int tx = 0; tx < 2; ++tx) {
+                        const Cplx<double> hb[3] = {
+                            c_scale(c_sub(c_scale(e_cur[tx][2], d_in[1]), c_scale(e_cur[tx][1], d_in[2])), 1.0 / eta_d),
+                            c_scale(c_sub(c_scale(e_cur[tx][0], d_in[2]), c_scale(e_cur[tx][2], d_in[0])), 1.0 / eta_d),
+                            c_scale(c_sub(c_scale(e_cur[tx][1], d_in[0]), c_scale(e_cur[tx][0], d_in[1])), 1.0 / eta_d)
+                        };
+                        const Cplx<double> jb[3] = {
+                            c_scale(c_sub(c_scale(hb[2], nb_ptr[1]), c_scale(hb[1], nb_ptr[2])), 2.0),
+                            c_scale(c_sub(c_scale(hb[0], nb_ptr[2]), c_scale(hb[2], nb_ptr[0])), 2.0),
+                            c_scale(c_sub(c_scale(hb[1], nb_ptr[0]), c_scale(hb[0], nb_ptr[1])), 2.0)
+                        };
+                        const Cplx<double> rj = {
+                            rx * jb[0].re + ry * jb[1].re + rz * jb[2].re,
+                            rx * jb[0].im + ry * jb[1].im + rz * jb[2].im
+                        };
+                        const Cplx<double> t2[3] = {
+                            c_sub(c_scale(rj, rx), jb[0]),
+                            c_sub(c_scale(rj, ry), jb[1]),
+                            c_sub(c_scale(rj, rz), jb[2])
+                        };
+                        for (int i = 0; i < 3; ++i) {
+                            const Cplx<double> term = c_scale(c_mul(amp, t2[i]), e0_d);
+                            sum[tx][i].re += static_cast<AccumReal>(term.re);
+                            sum[tx][i].im += static_cast<AccumReal>(term.im);
+                        }
+                    }
+                } else {
+                    for (int tx = 0; tx < 2; ++tx) {
+                        Cplx<double> e_inc[3] = {
+                            c_mul(e_cur[tx][0], path_c),
+                            c_mul(e_cur[tx][1], path_c),
+                            c_mul(e_cur[tx][2], path_c)
+                        };
+                        Cplx<double> df[3];
+                        dev_material_facet_field<double>(
+                            nb_ptr, d_in, r_vec, e_inc, kd, eta_d, area_b, cb_ptr,
+                            rte_b, rtm_b, df);
+                        for (int i = 0; i < 3; ++i) {
+                            sum[tx][i].re += static_cast<AccumReal>(df[i].re * e0_d);
+                            sum[tx][i].im += static_cast<AccumReal>(df[i].im * e0_d);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if (bounce < max_b) {
+            Cplx<double> e_next[2][3];
+            dev_reflect_e_polarized_d(e_cur[0], nb_ptr, d_in, d_next, wall_b, rte_b, rtm_b, e_next[0]);
+            dev_reflect_e_polarized_d(e_cur[1], nb_ptr, d_in, d_next, wall_b, rte_b, rtm_b, e_next[1]);
+            for (int i = 0; i < 3; ++i) {
+                e_cur[0][i] = e_next[0][i];
+                e_cur[1][i] = e_next[1][i];
+            }
+            cur_tri = ib;
+            cur_c[0] = cb_ptr[0];
+            cur_c[1] = cb_ptr[1];
+            cur_c[2] = cb_ptr[2];
+            d_in[0] = d_next[0];
+            d_in[1] = d_next[1];
+            d_in[2] = d_next[2];
+        }
+    }
 }
 
 // --- Main GPU Kernel ---
@@ -998,231 +1230,14 @@ __global__ void po_kernel(const Real* __restrict__ centroids, // [3N]
             }
         }
 
-        // 3. Multi-bounce SBR tracking (bounce 2 and bounce 3)
+        // 3. Multi-bounce SBR tracking (2..N bounces with polarized materials)
         if (bvh_data.max_bounces >= 2 && bvh_data.nodes != nullptr && t < n_mesh_tris) {
-            Real dot_na_r = nx * p.rx + ny * p.ry + nz * p.rz;
-            if (dot_na_r > Real(0)) {
-                double ca_w[3] = {static_cast<double>(cx) + bvh_data.phase_ref[0],
-                                  static_cast<double>(cy) + bvh_data.phase_ref[1],
-                                  static_cast<double>(cz) + bvh_data.phase_ref[2]};
-                double s_dot_na = static_cast<double>(p.kx * nx + p.ky * ny + p.kz * nz);
-                double d1[3] = {static_cast<double>(p.kx) - 2.0 * s_dot_na * static_cast<double>(nx),
-                                static_cast<double>(p.ky) - 2.0 * s_dot_na * static_cast<double>(ny),
-                                static_cast<double>(p.kz) - 2.0 * s_dot_na * static_cast<double>(nz)};
-
-                uint32_t ib = 0;
-                double hit_t1 = 0.0;
-                if (gpu_ray_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
-                                ca_w, d1, bvh_data.t_min, static_cast<uint32_t>(t), ib, hit_t1) &&
-                    ib != static_cast<uint32_t>(t)) {
-
-                    const double* nb_ptr = (mesh_normals != nullptr) ? &mesh_normals[3 * ib] : &reinterpret_cast<const double*>(normals)[3 * ib];
-                    double dot_nb_d1 = nb_ptr[0] * d1[0] + nb_ptr[1] * d1[1] + nb_ptr[2] * d1[2];
-                    if (dot_nb_d1 < 0.0) {
-                        const double* cb_ptr = (mesh_centroids != nullptr) ? &mesh_centroids[3 * ib] : &reinterpret_cast<const double*>(centroids)[3 * ib];
-                        double cb_w[3] = {cb_ptr[0] + bvh_data.phase_ref[0],
-                                          cb_ptr[1] + bvh_data.phase_ref[1],
-                                          cb_ptr[2] + bvh_data.phase_ref[2]};
-                        double area_b = (mesh_areas != nullptr) ? mesh_areas[ib] : static_cast<double>(areas[ib]);
-
-                        double d2[3] = {d1[0] - 2.0 * dot_nb_d1 * nb_ptr[0],
-                                        d1[1] - 2.0 * dot_nb_d1 * nb_ptr[1],
-                                        d1[2] - 2.0 * dot_nb_d1 * nb_ptr[2]};
-
-                        double dot_d2_r = d2[0] * static_cast<double>(p.rx) +
-                                          d2[1] * static_cast<double>(p.ry) +
-                                          d2[2] * static_cast<double>(p.rz);
-
-                        bool retro2 = (dot_d2_r > 1.0 - 1e-9);
-                        if (retro2) {
-                            double r_vec[3] = {static_cast<double>(p.rx), static_cast<double>(p.ry), static_cast<double>(p.rz)};
-                            bool exit_occ = gpu_occluded_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
-                                                             cb_w, r_vec, bvh_data.t_min, bvh_data.scene_limit, ib);
-                            if (!exit_occ) {
-                                double s_dot_ca_ref = static_cast<double>(p.kx) * static_cast<double>(cx) +
-                                                      static_cast<double>(p.ky) * static_cast<double>(cy) +
-                                                      static_cast<double>(p.kz) * static_cast<double>(cz);
-                                double d1_dot_cb_ca = d1[0] * (cb_ptr[0] - static_cast<double>(cx)) +
-                                                      d1[1] * (cb_ptr[1] - static_cast<double>(cy)) +
-                                                      d1[2] * (cb_ptr[2] - static_cast<double>(cz));
-                                double r_dot_cb_ref = static_cast<double>(p.rx) * cb_ptr[0] +
-                                                      static_cast<double>(p.ry) * cb_ptr[1] +
-                                                      static_cast<double>(p.rz) * cb_ptr[2];
-
-                                double phi_2b = -static_cast<double>(p.k) * (s_dot_ca_ref + d1_dot_cb_ca) +
-                                                 static_cast<double>(p.k) * r_dot_cb_ref;
-                                Real s_phi2, c_phi2;
-                                fsincos(static_cast<Real>(phi_2b), &s_phi2, &c_phi2);
-
-                                Real amp_val = static_cast<Real>(static_cast<double>(p.k) / (4.0 * 3.14159265358979323846) * area_b);
-                                Real amp_re = -amp_val * s_phi2;
-                                Real amp_im =  amp_val * c_phi2;
-
-                                // tx = 0: H transmit
-                                {
-                                    Real ein[3] = {p.ehx / p.e0, p.ehy / p.e0, p.ehz / p.e0};
-                                    Real dot_e_na = ein[0] * nx + ein[1] * ny + ein[2] * nz;
-                                    Real e1[3] = {Real(2) * dot_e_na * nx - ein[0],
-                                                  Real(2) * dot_e_na * ny - ein[1],
-                                                  Real(2) * dot_e_na * nz - ein[2]};
-                                    Real hb[3] = {static_cast<Real>(d1[1]) * e1[2] - static_cast<Real>(d1[2]) * e1[1],
-                                                  static_cast<Real>(d1[2]) * e1[0] - static_cast<Real>(d1[0]) * e1[2],
-                                                  static_cast<Real>(d1[0]) * e1[1] - static_cast<Real>(d1[1]) * e1[0]};
-                                    Real nb_r[3] = {static_cast<Real>(nb_ptr[0]), static_cast<Real>(nb_ptr[1]), static_cast<Real>(nb_ptr[2])};
-                                    Real jb[3] = {Real(2) * (nb_r[1] * hb[2] - nb_r[2] * hb[1]),
-                                                  Real(2) * (nb_r[2] * hb[0] - nb_r[0] * hb[2]),
-                                                  Real(2) * (nb_r[0] * hb[1] - nb_r[1] * hb[0])};
-                                    Real r_dot_jb = p.rx * jb[0] + p.ry * jb[1] + p.rz * jb[2];
-                                    Real t2[3] = {r_dot_jb * p.rx - jb[0],
-                                                  r_dot_jb * p.ry - jb[1],
-                                                  r_dot_jb * p.rz - jb[2]};
-                                    for (int i = 0; i < 3; ++i) {
-                                        Real term = t2[i] * p.e0;
-                                        sum[0][i].re += amp_re * term;
-                                        sum[0][i].im += amp_im * term;
-                                    }
-                                }
-                                // tx = 1: V transmit
-                                {
-                                    Real ein[3] = {p.evx / p.e0, p.evy / p.e0, p.evz / p.e0};
-                                    Real dot_e_na = ein[0] * nx + ein[1] * ny + ein[2] * nz;
-                                    Real e1[3] = {Real(2) * dot_e_na * nx - ein[0],
-                                                  Real(2) * dot_e_na * ny - ein[1],
-                                                  Real(2) * dot_e_na * nz - ein[2]};
-                                    Real hb[3] = {static_cast<Real>(d1[1]) * e1[2] - static_cast<Real>(d1[2]) * e1[1],
-                                                  static_cast<Real>(d1[2]) * e1[0] - static_cast<Real>(d1[0]) * e1[2],
-                                                  static_cast<Real>(d1[0]) * e1[1] - static_cast<Real>(d1[1]) * e1[0]};
-                                    Real nb_r[3] = {static_cast<Real>(nb_ptr[0]), static_cast<Real>(nb_ptr[1]), static_cast<Real>(nb_ptr[2])};
-                                    Real jb[3] = {Real(2) * (nb_r[1] * hb[2] - nb_r[2] * hb[1]),
-                                                  Real(2) * (nb_r[2] * hb[0] - nb_r[0] * hb[2]),
-                                                  Real(2) * (nb_r[0] * hb[1] - nb_r[1] * hb[0])};
-                                    Real r_dot_jb = p.rx * jb[0] + p.ry * jb[1] + p.rz * jb[2];
-                                    Real t2[3] = {r_dot_jb * p.rx - jb[0],
-                                                  r_dot_jb * p.ry - jb[1],
-                                                  r_dot_jb * p.rz - jb[2]};
-                                    for (int i = 0; i < 3; ++i) {
-                                        Real term = t2[i] * p.e0;
-                                        sum[1][i].re += amp_re * term;
-                                        sum[1][i].im += amp_im * term;
-                                    }
-                                }
-                            }
-                        } else if (bvh_data.max_bounces >= 3) {
-                            uint32_t ic = 0;
-                            double hit_t2 = 0.0;
-                            if (gpu_ray_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
-                                            cb_w, d2, bvh_data.t_min, ib, ic, hit_t2) &&
-                                ic != ib) {
-                                const double* nc_ptr = (mesh_normals != nullptr) ? &mesh_normals[3 * ic] : &reinterpret_cast<const double*>(normals)[3 * ic];
-                                double dot_nc_d2 = nc_ptr[0] * d2[0] + nc_ptr[1] * d2[1] + nc_ptr[2] * d2[2];
-                                if (dot_nc_d2 < 0.0) {
-                                    const double* cc_ptr = (mesh_centroids != nullptr) ? &mesh_centroids[3 * ic] : &reinterpret_cast<const double*>(centroids)[3 * ic];
-                                    double cc_w[3] = {cc_ptr[0] + bvh_data.phase_ref[0],
-                                                      cc_ptr[1] + bvh_data.phase_ref[1],
-                                                      cc_ptr[2] + bvh_data.phase_ref[2]};
-                                    double area_c = (mesh_areas != nullptr) ? mesh_areas[ic] : static_cast<double>(areas[ic]);
-
-                                    double d3[3] = {d2[0] - 2.0 * dot_nc_d2 * nc_ptr[0],
-                                                    d2[1] - 2.0 * dot_nc_d2 * nc_ptr[1],
-                                                    d2[2] - 2.0 * dot_nc_d2 * nc_ptr[2]};
-
-                                    double dot_d3_r = d3[0] * static_cast<double>(p.rx) +
-                                                      d3[1] * static_cast<double>(p.ry) +
-                                                      d3[2] * static_cast<double>(p.rz);
-
-                                    if (dot_d3_r > 1.0 - 1e-9) {
-                                        double r_vec[3] = {static_cast<double>(p.rx), static_cast<double>(p.ry), static_cast<double>(p.rz)};
-                                        bool exit_occ3 = gpu_occluded_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
-                                                                         cc_w, r_vec, bvh_data.t_min, bvh_data.scene_limit, ic);
-                                        if (!exit_occ3) {
-                                            double s_dot_ca_ref = static_cast<double>(p.kx) * static_cast<double>(cx) +
-                                                                  static_cast<double>(p.ky) * static_cast<double>(cy) +
-                                                                  static_cast<double>(p.kz) * static_cast<double>(cz);
-                                            double d1_dot_cb_ca = d1[0] * (cb_ptr[0] - static_cast<double>(cx)) +
-                                                                  d1[1] * (cb_ptr[1] - static_cast<double>(cy)) +
-                                                                  d1[2] * (cb_ptr[2] - static_cast<double>(cz));
-                                            double d2_dot_cc_cb = d2[0] * (cc_ptr[0] - cb_ptr[0]) +
-                                                                  d2[1] * (cc_ptr[1] - cb_ptr[1]) +
-                                                                  d2[2] * (cc_ptr[2] - cb_ptr[2]);
-                                            double r_dot_cc_ref = static_cast<double>(p.rx) * cc_ptr[0] +
-                                                                  static_cast<double>(p.ry) * cc_ptr[1] +
-                                                                  static_cast<double>(p.rz) * cc_ptr[2];
-
-                                            double phi_3b = -static_cast<double>(p.k) * (s_dot_ca_ref + d1_dot_cb_ca + d2_dot_cc_cb) +
-                                                             static_cast<double>(p.k) * r_dot_cc_ref;
-                                            Real s_phi3, c_phi3;
-                                            fsincos(static_cast<Real>(phi_3b), &s_phi3, &c_phi3);
-
-                                            Real amp_val3 = static_cast<Real>(static_cast<double>(p.k) / (4.0 * 3.14159265358979323846) * area_c);
-                                            Real amp_re3 = -amp_val3 * s_phi3;
-                                            Real amp_im3 =  amp_val3 * c_phi3;
-
-                                            // tx = 0: H transmit
-                                            {
-                                                Real ein[3] = {p.ehx / p.e0, p.ehy / p.e0, p.ehz / p.e0};
-                                                Real dot_e_na = ein[0] * nx + ein[1] * ny + ein[2] * nz;
-                                                Real e1[3] = {Real(2) * dot_e_na * nx - ein[0],
-                                                              Real(2) * dot_e_na * ny - ein[1],
-                                                              Real(2) * dot_e_na * nz - ein[2]};
-                                                Real nb_r[3] = {static_cast<Real>(nb_ptr[0]), static_cast<Real>(nb_ptr[1]), static_cast<Real>(nb_ptr[2])};
-                                                Real dot_e1_nb = e1[0] * nb_r[0] + e1[1] * nb_r[1] + e1[2] * nb_r[2];
-                                                Real e2[3] = {Real(2) * dot_e1_nb * nb_r[0] - e1[0],
-                                                              Real(2) * dot_e1_nb * nb_r[1] - e1[1],
-                                                              Real(2) * dot_e1_nb * nb_r[2] - e1[2]};
-                                                Real hc[3] = {static_cast<Real>(d2[1]) * e2[2] - static_cast<Real>(d2[2]) * e2[1],
-                                                              static_cast<Real>(d2[2]) * e2[0] - static_cast<Real>(d2[0]) * e2[2],
-                                                              static_cast<Real>(d2[0]) * e2[1] - static_cast<Real>(d2[1]) * e2[0]};
-                                                Real nc_r[3] = {static_cast<Real>(nc_ptr[0]), static_cast<Real>(nc_ptr[1]), static_cast<Real>(nc_ptr[2])};
-                                                Real jc[3] = {Real(2) * (nc_r[1] * hc[2] - nc_r[2] * hc[1]),
-                                                              Real(2) * (nc_r[2] * hc[0] - nc_r[0] * hc[2]),
-                                                              Real(2) * (nc_r[0] * hc[1] - nc_r[1] * hc[0])};
-                                                Real r_dot_jc = p.rx * jc[0] + p.ry * jc[1] + p.rz * jc[2];
-                                                Real t2[3] = {r_dot_jc * p.rx - jc[0],
-                                                              r_dot_jc * p.ry - jc[1],
-                                                              r_dot_jc * p.rz - jc[2]};
-                                                for (int i = 0; i < 3; ++i) {
-                                                    Real term = t2[i] * p.e0;
-                                                    sum[0][i].re += amp_re3 * term;
-                                                    sum[0][i].im += amp_im3 * term;
-                                                }
-                                            }
-                                            // tx = 1: V transmit
-                                            {
-                                                Real ein[3] = {p.evx / p.e0, p.evy / p.e0, p.evz / p.e0};
-                                                Real dot_e_na = ein[0] * nx + ein[1] * ny + ein[2] * nz;
-                                                Real e1[3] = {Real(2) * dot_e_na * nx - ein[0],
-                                                              Real(2) * dot_e_na * ny - ein[1],
-                                                              Real(2) * dot_e_na * nz - ein[2]};
-                                                Real nb_r[3] = {static_cast<Real>(nb_ptr[0]), static_cast<Real>(nb_ptr[1]), static_cast<Real>(nb_ptr[2])};
-                                                Real dot_e1_nb = e1[0] * nb_r[0] + e1[1] * nb_r[1] + e1[2] * nb_r[2];
-                                                Real e2[3] = {Real(2) * dot_e1_nb * nb_r[0] - e1[0],
-                                                              Real(2) * dot_e1_nb * nb_r[1] - e1[1],
-                                                              Real(2) * dot_e1_nb * nb_r[2] - e1[2]};
-                                                Real hc[3] = {static_cast<Real>(d2[1]) * e2[2] - static_cast<Real>(d2[2]) * e2[1],
-                                                              static_cast<Real>(d2[2]) * e2[0] - static_cast<Real>(d2[0]) * e2[2],
-                                                              static_cast<Real>(d2[0]) * e2[1] - static_cast<Real>(d2[1]) * e2[0]};
-                                                Real nc_r[3] = {static_cast<Real>(nc_ptr[0]), static_cast<Real>(nc_ptr[1]), static_cast<Real>(nc_ptr[2])};
-                                                Real jc[3] = {Real(2) * (nc_r[1] * hc[2] - nc_r[2] * hc[1]),
-                                                              Real(2) * (nc_r[2] * hc[0] - nc_r[0] * hc[2]),
-                                                              Real(2) * (nc_r[0] * hc[1] - nc_r[1] * hc[0])};
-                                                Real r_dot_jc = p.rx * jc[0] + p.ry * jc[1] + p.rz * jc[2];
-                                                Real t2[3] = {r_dot_jc * p.rx - jc[0],
-                                                              r_dot_jc * p.ry - jc[1],
-                                                              r_dot_jc * p.rz - jc[2]};
-                                                for (int i = 0; i < 3; ++i) {
-                                                    Real term = t2[i] * p.e0;
-                                                    sum[1][i].re += amp_re3 * term;
-                                                    sum[1][i].im += amp_im3 * term;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            dev_trace_sbr_bounces<Real, Real>(
+                p, bvh_data, mat_indices, static_cast<uint32_t>(t),
+                static_cast<double>(cx), static_cast<double>(cy), static_cast<double>(cz),
+                static_cast<double>(nx), static_cast<double>(ny), static_cast<double>(nz),
+                mesh_centroids, mesh_normals, mesh_areas,
+                sum);
         }
     }
 
@@ -1502,217 +1517,13 @@ __global__ void po_mixed_kernel(const float* __restrict__ centroids, // [3N]
             }
         }
 
-        // Multi-bounce SBR tracking
+        // Multi-bounce SBR tracking (2..N bounces with polarized materials)
         if (bvh_data.max_bounces >= 2 && bvh_data.nodes != nullptr && t < n_mesh_tris) {
-            double dot_na_r = nx * p.rx + ny * p.ry + nz * p.rz;
-            if (dot_na_r > 0.0) {
-                double ca_w[3] = {cx + bvh_data.phase_ref[0],
-                                  cy + bvh_data.phase_ref[1],
-                                  cz + bvh_data.phase_ref[2]};
-                double s_dot_na = p.kx * nx + p.ky * ny + p.kz * nz;
-                double d1[3] = {p.kx - 2.0 * s_dot_na * nx,
-                                p.ky - 2.0 * s_dot_na * ny,
-                                p.kz - 2.0 * s_dot_na * nz};
-
-                uint32_t ib = 0;
-                double hit_t1 = 0.0;
-                if (gpu_ray_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
-                                ca_w, d1, bvh_data.t_min, static_cast<uint32_t>(t), ib, hit_t1) &&
-                    ib != static_cast<uint32_t>(t)) {
-
-                    const double* nb_ptr = (mesh_normals != nullptr) ? &mesh_normals[3 * ib] : &nx;
-                    double dot_nb_d1 = nb_ptr[0] * d1[0] + nb_ptr[1] * d1[1] + nb_ptr[2] * d1[2];
-                    if (dot_nb_d1 < 0.0) {
-                        const double* cb_ptr = (mesh_centroids != nullptr) ? &mesh_centroids[3 * ib] : &cx;
-                        double cb_w[3] = {cb_ptr[0] + bvh_data.phase_ref[0],
-                                          cb_ptr[1] + bvh_data.phase_ref[1],
-                                          cb_ptr[2] + bvh_data.phase_ref[2]};
-                        double area_b = (mesh_areas != nullptr) ? mesh_areas[ib] : area_t;
-
-                        double d2[3] = {d1[0] - 2.0 * dot_nb_d1 * nb_ptr[0],
-                                        d1[1] - 2.0 * dot_nb_d1 * nb_ptr[1],
-                                        d1[2] - 2.0 * dot_nb_d1 * nb_ptr[2]};
-
-                        double dot_d2_r = d2[0] * p.rx + d2[1] * p.ry + d2[2] * p.rz;
-                        bool retro2 = (dot_d2_r > 1.0 - 1e-9);
-                        if (retro2) {
-                            double r_vec[3] = {p.rx, p.ry, p.rz};
-                            bool exit_occ = gpu_occluded_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
-                                                             cb_w, r_vec, bvh_data.t_min, bvh_data.scene_limit, ib);
-                            if (!exit_occ) {
-                                double s_dot_ca_ref = p.kx * cx + p.ky * cy + p.kz * cz;
-                                double d1_dot_cb_ca = d1[0] * (cb_ptr[0] - cx) +
-                                                      d1[1] * (cb_ptr[1] - cy) +
-                                                      d1[2] * (cb_ptr[2] - cz);
-                                double r_dot_cb_ref = p.rx * cb_ptr[0] + p.ry * cb_ptr[1] + p.rz * cb_ptr[2];
-
-                                double phi_2b = -p.k * (s_dot_ca_ref + d1_dot_cb_ca) + p.k * r_dot_cb_ref;
-                                double s_phi2, c_phi2;
-                                fsincos(phi_2b, &s_phi2, &c_phi2);
-
-                                double amp_val = p.k / (4.0 * 3.14159265358979323846) * area_b;
-                                double amp_re = -amp_val * s_phi2;
-                                double amp_im =  amp_val * c_phi2;
-
-                                // tx = 0: H transmit
-                                {
-                                    double ein[3] = {p.ehx / p.e0, p.ehy / p.e0, p.ehz / p.e0};
-                                    double dot_e_na = ein[0] * nx + ein[1] * ny + ein[2] * nz;
-                                    double e1[3] = {2.0 * dot_e_na * nx - ein[0],
-                                                  2.0 * dot_e_na * ny - ein[1],
-                                                  2.0 * dot_e_na * nz - ein[2]};
-                                    double hb[3] = {d1[1] * e1[2] - d1[2] * e1[1],
-                                                  d1[2] * e1[0] - d1[0] * e1[2],
-                                                  d1[0] * e1[1] - d1[1] * e1[0]};
-                                    double nb_r[3] = {nb_ptr[0], nb_ptr[1], nb_ptr[2]};
-                                    double jb[3] = {2.0 * (nb_r[1] * hb[2] - nb_r[2] * hb[1]),
-                                                  2.0 * (nb_r[2] * hb[0] - nb_r[0] * hb[2]),
-                                                  2.0 * (nb_r[0] * hb[1] - nb_r[1] * hb[0])};
-                                    double r_dot_jb = p.rx * jb[0] + p.ry * jb[1] + p.rz * jb[2];
-                                    double t2[3] = {r_dot_jb * p.rx - jb[0],
-                                                  r_dot_jb * p.ry - jb[1],
-                                                  r_dot_jb * p.rz - jb[2]};
-                                    for (int i = 0; i < 3; ++i) {
-                                        double term = t2[i] * p.e0;
-                                        sum[0][i].re += amp_re * term;
-                                        sum[0][i].im += amp_im * term;
-                                    }
-                                }
-                                // tx = 1: V transmit
-                                {
-                                    double ein[3] = {p.evx / p.e0, p.evy / p.e0, p.evz / p.e0};
-                                    double dot_e_na = ein[0] * nx + ein[1] * ny + ein[2] * nz;
-                                    double e1[3] = {2.0 * dot_e_na * nx - ein[0],
-                                                  2.0 * dot_e_na * ny - ein[1],
-                                                  2.0 * dot_e_na * nz - ein[2]};
-                                    double hb[3] = {d1[1] * e1[2] - d1[2] * e1[1],
-                                                  d1[2] * e1[0] - d1[0] * e1[2],
-                                                  d1[0] * e1[1] - d1[1] * e1[0]};
-                                    double nb_r[3] = {nb_ptr[0], nb_ptr[1], nb_ptr[2]};
-                                    double jb[3] = {2.0 * (nb_r[1] * hb[2] - nb_r[2] * hb[1]),
-                                                  2.0 * (nb_r[2] * hb[0] - nb_r[0] * hb[2]),
-                                                  2.0 * (nb_r[0] * hb[1] - nb_r[1] * hb[0])};
-                                    double r_dot_jb = p.rx * jb[0] + p.ry * jb[1] + p.rz * jb[2];
-                                    double t2[3] = {r_dot_jb * p.rx - jb[0],
-                                                  r_dot_jb * p.ry - jb[1],
-                                                  r_dot_jb * p.rz - jb[2]};
-                                    for (int i = 0; i < 3; ++i) {
-                                        double term = t2[i] * p.e0;
-                                        sum[1][i].re += amp_re * term;
-                                        sum[1][i].im += amp_im * term;
-                                    }
-                                }
-                            }
-                        } else if (bvh_data.max_bounces >= 3) {
-                            uint32_t ic = 0;
-                            double hit_t2 = 0.0;
-                            if (gpu_ray_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
-                                            cb_w, d2, bvh_data.t_min, ib, ic, hit_t2) &&
-                                ic != ib) {
-                                const double* nc_ptr = (mesh_normals != nullptr) ? &mesh_normals[3 * ic] : &nx;
-                                double dot_nc_d2 = nc_ptr[0] * d2[0] + nc_ptr[1] * d2[1] + nc_ptr[2] * d2[2];
-                                if (dot_nc_d2 < 0.0) {
-                                    const double* cc_ptr = (mesh_centroids != nullptr) ? &mesh_centroids[3 * ic] : &cx;
-                                    double cc_w[3] = {cc_ptr[0] + bvh_data.phase_ref[0],
-                                                      cc_ptr[1] + bvh_data.phase_ref[1],
-                                                      cc_ptr[2] + bvh_data.phase_ref[2]};
-                                    double area_c = (mesh_areas != nullptr) ? mesh_areas[ic] : area_t;
-
-                                    double d3[3] = {d2[0] - 2.0 * dot_nc_d2 * nc_ptr[0],
-                                                    d2[1] - 2.0 * dot_nc_d2 * nc_ptr[1],
-                                                    d2[2] - 2.0 * dot_nc_d2 * nc_ptr[2]};
-
-                                    double dot_d3_r = d3[0] * p.rx + d3[1] * p.ry + d3[2] * p.rz;
-
-                                    if (dot_d3_r > 1.0 - 1e-9) {
-                                        double r_vec[3] = {p.rx, p.ry, p.rz};
-                                        bool exit_occ3 = gpu_occluded_bvh(bvh_data.nodes, bvh_data.order, bvh_data.tri_vertices,
-                                                                         cc_w, r_vec, bvh_data.t_min, bvh_data.scene_limit, ic);
-                                        if (!exit_occ3) {
-                                            double s_dot_ca_ref = p.kx * cx + p.ky * cy + p.kz * cz;
-                                            double d1_dot_cb_ca = d1[0] * (cb_ptr[0] - cx) +
-                                                                  d1[1] * (cb_ptr[1] - cy) +
-                                                                  d1[2] * (cb_ptr[2] - cz);
-                                            double d2_dot_cc_cb = d2[0] * (cc_ptr[0] - cb_ptr[0]) +
-                                                                  d2[1] * (cc_ptr[1] - cb_ptr[1]) +
-                                                                  d2[2] * (cc_ptr[2] - cb_ptr[2]);
-                                            double r_dot_cc_ref = p.rx * cc_ptr[0] + p.ry * cc_ptr[1] + p.rz * cc_ptr[2];
-
-                                            double phi_3b = -p.k * (s_dot_ca_ref + d1_dot_cb_ca + d2_dot_cc_cb) +
-                                                             p.k * r_dot_cc_ref;
-                                            double s_phi3, c_phi3;
-                                            fsincos(phi_3b, &s_phi3, &c_phi3);
-
-                                            double amp_val3 = p.k / (4.0 * 3.14159265358979323846) * area_c;
-                                            double amp_re3 = -amp_val3 * s_phi3;
-                                            double amp_im3 =  amp_val3 * c_phi3;
-
-                                            // tx = 0: H transmit
-                                            {
-                                                double ein[3] = {p.ehx / p.e0, p.ehy / p.e0, p.ehz / p.e0};
-                                                double dot_e_na = ein[0] * nx + ein[1] * ny + ein[2] * nz;
-                                                double e1[3] = {2.0 * dot_e_na * nx - ein[0],
-                                                              2.0 * dot_e_na * ny - ein[1],
-                                                              2.0 * dot_e_na * nz - ein[2]};
-                                                double nb_r[3] = {nb_ptr[0], nb_ptr[1], nb_ptr[2]};
-                                                double dot_e1_nb = e1[0] * nb_r[0] + e1[1] * nb_r[1] + e1[2] * nb_r[2];
-                                                double e2[3] = {2.0 * dot_e1_nb * nb_r[0] - e1[0],
-                                                              2.0 * dot_e1_nb * nb_r[1] - e1[1],
-                                                              2.0 * dot_e1_nb * nb_r[2] - e1[2]};
-                                                double hc[3] = {d2[1] * e2[2] - d2[2] * e2[1],
-                                                              d2[2] * e2[0] - d2[0] * e2[2],
-                                                              d2[0] * e2[1] - d2[1] * e2[0]};
-                                                double nc_r[3] = {nc_ptr[0], nc_ptr[1], nc_ptr[2]};
-                                                double jc[3] = {2.0 * (nc_r[1] * hc[2] - nc_r[2] * hc[1]),
-                                                              2.0 * (nc_r[2] * hc[0] - nc_r[0] * hc[2]),
-                                                              2.0 * (nc_r[0] * hc[1] - nc_r[1] * hc[0])};
-                                                double r_dot_jc = p.rx * jc[0] + p.ry * jc[1] + p.rz * jc[2];
-                                                double t2[3] = {r_dot_jc * p.rx - jc[0],
-                                                              r_dot_jc * p.ry - jc[1],
-                                                              r_dot_jc * p.rz - jc[2]};
-                                                for (int i = 0; i < 3; ++i) {
-                                                    double term = t2[i] * p.e0;
-                                                    sum[0][i].re += amp_re3 * term;
-                                                    sum[0][i].im += amp_im3 * term;
-                                                }
-                                            }
-                                            // tx = 1: V transmit
-                                            {
-                                                double ein[3] = {p.evx / p.e0, p.evy / p.e0, p.evz / p.e0};
-                                                double dot_e_na = ein[0] * nx + ein[1] * ny + ein[2] * nz;
-                                                double e1[3] = {2.0 * dot_e_na * nx - ein[0],
-                                                              2.0 * dot_e_na * ny - ein[1],
-                                                              2.0 * dot_e_na * nz - ein[2]};
-                                                double nb_r[3] = {nb_ptr[0], nb_ptr[1], nb_ptr[2]};
-                                                double dot_e1_nb = e1[0] * nb_r[0] + e1[1] * nb_r[1] + e1[2] * nb_r[2];
-                                                double e2[3] = {2.0 * dot_e1_nb * nb_r[0] - e1[0],
-                                                              2.0 * dot_e1_nb * nb_r[1] - e1[1],
-                                                              2.0 * dot_e1_nb * nb_r[2] - e1[2]};
-                                                double hc[3] = {d2[1] * e2[2] - d2[2] * e2[1],
-                                                              d2[2] * e2[0] - d2[0] * e2[2],
-                                                              d2[0] * e2[1] - d2[1] * e2[0]};
-                                                double nc_r[3] = {nc_ptr[0], nc_ptr[1], nc_ptr[2]};
-                                                double jc[3] = {2.0 * (nc_r[1] * hc[2] - nc_r[2] * hc[1]),
-                                                              2.0 * (nc_r[2] * hc[0] - nc_r[0] * hc[2]),
-                                                              2.0 * (nc_r[0] * hc[1] - nc_r[1] * hc[0])};
-                                                double r_dot_jc = p.rx * jc[0] + p.ry * jc[1] + p.rz * jc[2];
-                                                double t2[3] = {r_dot_jc * p.rx - jc[0],
-                                                              r_dot_jc * p.ry - jc[1],
-                                                              r_dot_jc * p.rz - jc[2]};
-                                                for (int i = 0; i < 3; ++i) {
-                                                    double term = t2[i] * p.e0;
-                                                    sum[1][i].re += amp_re3 * term;
-                                                    sum[1][i].im += amp_im3 * term;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            dev_trace_sbr_bounces<double, double>(
+                p, bvh_data, mat_indices, static_cast<uint32_t>(t),
+                cx, cy, cz, nx, ny, nz,
+                mesh_centroids, mesh_normals, mesh_areas,
+                sum);
         }
     }
 

@@ -536,26 +536,28 @@ PoResult solve_typed(const NormalizedMesh& mesh, const SamplePlan& plan,
                                    d.z - 2.0 * p * n.z);
             };
 
-            auto calc_refl = [&](size_t tri_idx, double cos_inc) -> D {
-                if (!material.enabled) return {1.0, 0.0};
-                WallType wall = WallType::Pec;
+            auto eval_refl_te_tm = [&](size_t tri_idx, double cos_inc, WallType& out_wall,
+                                       D& out_rte, D& out_rtm) {
+                out_wall = WallType::Pec;
+                out_rte = {-1.0, 0.0};
+                out_rtm = {1.0, 0.0};
+                if (!use_material) return;
                 const MaterialModel* model = nullptr;
                 if (has_multi_material) {
                     if (tri_idx < material.facet_material_indices.size()) {
                         uint32_t midx = material.facet_material_indices[tri_idx];
                         if (midx < material.models.size()) {
                             model = &material.models[midx];
-                            wall = model->type;
+                            out_wall = model->type;
                         }
                     }
                 } else if (material.wall != WallType::Pec) {
-                    wall = material.wall;
+                    out_wall = material.wall;
                     model = &material.model;
                 }
-                if (wall == WallType::Pec || model == nullptr) return {1.0, 0.0};
+                if (out_wall == WallType::Pec || model == nullptr) return;
                 const double cos_i = std::min(1.0, std::max(0.0, cos_inc));
-                std::complex<double> r_te{-1.0, 0.0}, r_tm{1.0, 0.0};
-                if (wall == WallType::Dielectric) {
+                if (out_wall == WallType::Dielectric) {
                     ComplexMedium wmed;
                     if (has_multi_material) {
                         uint32_t midx = material.facet_material_indices[tri_idx];
@@ -564,16 +566,48 @@ PoResult solve_typed(const NormalizedMesh& mesh, const SamplePlan& plan,
                         wmed = wall_per_freq[fi];
                     }
                     const FresnelResult fr = fresnel(incident, wmed, cos_i);
-                    r_te = fr.r_te; r_tm = fr.r_tm;
-                } else if (wall == WallType::Coated) {
+                    out_rte = fr.r_te;
+                    out_rtm = fr.r_tm;
+                } else if (out_wall == WallType::Coated) {
                     const double lambda_vac = kSpeedOfLight / freq;
                     const CoatedResult cr = coated_pec_reflection(incident, model->layers, cos_i, lambda_vac);
-                    r_te = cr.r_te; r_tm = cr.r_tm;
-                } else if (wall == WallType::Impedance) {
+                    out_rte = cr.r_te;
+                    out_rtm = cr.r_tm;
+                } else if (out_wall == WallType::Impedance) {
                     const auto ir = impedance_reflection(model->surface_impedance, cos_i);
-                    r_te = ir.r_te; r_tm = ir.r_tm;
+                    out_rte = ir.r_te;
+                    out_rtm = ir.r_tm;
                 }
-                return 0.5 * (r_te + r_tm);
+            };
+
+            auto basis_for_hit = [](const geom::Vec3d& n, const geom::Vec3d& d_in,
+                                    const geom::Vec3d& d_out, geom::Vec3d& e_te,
+                                    geom::Vec3d& tm_inc, geom::Vec3d& tm_ref) {
+                e_te = geom::cross(n, d_in);
+                if (e_te.lengthSquared() <= 1e-24) {
+                    const geom::Vec3d ax =
+                        (std::abs(n.x) <= std::abs(n.y) && std::abs(n.x) <= std::abs(n.z))
+                            ? geom::Vec3d{1.0, 0.0, 0.0}
+                        : (std::abs(n.y) <= std::abs(n.z) ? geom::Vec3d{0.0, 1.0, 0.0}
+                                                           : geom::Vec3d{0.0, 0.0, 1.0});
+                    e_te = geom::cross(n, ax);
+                }
+                e_te.normalize();
+                tm_inc = geom::cross(d_in, e_te);
+                tm_ref = geom::cross(d_out, e_te);
+            };
+
+            auto reflect_e_pol = [&](const D3& e, const geom::Vec3d& n, const geom::Vec3d& d_in,
+                                     const geom::Vec3d& d_out, WallType w,
+                                     const D& r_te, const D& r_tm) -> D3 {
+                if (w == WallType::Pec) return reflect_e(e, n);
+                geom::Vec3d e_te, tm_inc, tm_ref;
+                basis_for_hit(n, d_in, d_out, e_te, tm_inc, tm_ref);
+                const D a_te = dot3(e, e_te);
+                const D a_tm = dot3(e, tm_inc);
+                return {r_te * a_te * e_te.x + r_tm * a_tm * tm_ref.x,
+                        r_te * a_te * e_te.y + r_tm * a_tm * tm_ref.y,
+                        r_te * a_te * e_te.z + r_tm * a_tm * tm_ref.z};
             };
 
             const size_t ntri = mesh.triangles.size();
@@ -582,95 +616,87 @@ PoResult solve_typed(const NormalizedMesh& mesh, const SamplePlan& plan,
                 if (!(geom::dot(na, r) > 0.0)) continue;
                 const geom::Vec3d ca = mesh_centroids[ia];
                 const geom::Vec3d d1 = reflect_d(s, na);
-                const auto hit = ray_bvh(bvh, mesh, ca, d1, tmin, uint32_t(ia));
-                if (!hit) continue;
-                const size_t ib = hit->tri;
-                if (ib == ia) continue;
-                const geom::Vec3d nb = mesh.normals[ib];
-                if (!(geom::dot(nb, d1) < 0.0)) continue;
-                const geom::Vec3d cb = mesh_centroids[ib];
-                if (!(geom::dot(reflect_d(d1, nb), r) > 1.0 - 1e-9)) continue;
-                const auto exit = ray_bvh(bvh, mesh, cb, r, tmin, uint32_t(ib));
-                if (exit && exit->t < scene) continue;
-                ++chains_fired;
-                D refl_scale{1.0, 0.0};
-                if (use_material) {
-                    refl_scale = calc_refl(ia, std::abs(geom::dot(na, s))) *
-                                 calc_refl(ib, std::abs(geom::dot(nb, d1)));
-                }
-                const D path = std::exp(D(0.0, -kd * (geom::dot(s, ca - phase_ref) +
-                                                       geom::dot(d1, cb - ca))));
-                const D amp = D(0.0, 1.0) * kd * eta_d / (4.0 * std::numbers::pi) *
-                              static_cast<double>(mesh.areas[ib]) *
-                              std::exp(D(0.0, kd * geom::dot(r, cb - phase_ref))) * refl_scale;
-                for (int tx = 0; tx < 2; ++tx) {
-                    const D3 ein = {tx_e[tx].x / e0_d, tx_e[tx].y / e0_d,
-                                    tx_e[tx].z / e0_d};
-                    const D3 e1 = reflect_e(ein, na);
-                    D3 hb = cross3(d1, e1);
-                    for (auto& c : hb) c *= path / eta_d;
-                    const D3 jb0 = cross3(nb, hb);
-                    const D3 jb{2.0 * jb0[0], 2.0 * jb0[1], 2.0 * jb0[2]};
-                    const D3 t1 = cross3(r, jb);
-                    const D3 t2 = cross3(r, t1);
-                    for (int i = 0; i < 3; ++i)
-                        f_tx[tx][i] += C(static_cast<Real>((amp * t2[i]).real() * e0_d),
-                                         static_cast<Real>((amp * t2[i]).imag() * e0_d));
-                }
-            }
-            if (go.max_bounces >= 3) {
-                for (size_t ia = 0; ia < ntri; ++ia) {
-                    const geom::Vec3d na = mesh.normals[ia];
-                    if (!(geom::dot(na, r) > 0.0)) continue;
-                    const geom::Vec3d ca = mesh_centroids[ia];
-                    const geom::Vec3d d1 = reflect_d(s, na);
-                    const auto hit1 = ray_bvh(bvh, mesh, ca, d1, tmin, uint32_t(ia));
-                    if (!hit1) continue;
-                    const size_t ib = hit1->tri;
-                    if (ib == ia) continue;
+
+                WallType wall_a = WallType::Pec;
+                D rte_a{-1.0, 0.0}, rtm_a{1.0, 0.0};
+                eval_refl_te_tm(ia, std::abs(geom::dot(na, s)), wall_a, rte_a, rtm_a);
+
+                D3 e_cur[2] = {
+                    reflect_e_pol({tx_e[0].x / e0_d, tx_e[0].y / e0_d, tx_e[0].z / e0_d},
+                                  na, s, d1, wall_a, rte_a, rtm_a),
+                    reflect_e_pol({tx_e[1].x / e0_d, tx_e[1].y / e0_d, tx_e[1].z / e0_d},
+                                  na, s, d1, wall_a, rte_a, rtm_a)
+                };
+
+                size_t cur_tri = ia;
+                geom::Vec3d cur_c = ca;
+                geom::Vec3d d_in = d1;
+                double path_len = geom::dot(s, ca - phase_ref);
+
+                for (int bounce = 2; bounce <= go.max_bounces; ++bounce) {
+                    const auto hit = ray_bvh(bvh, mesh, cur_c, d_in, tmin, uint32_t(cur_tri));
+                    if (!hit) break;
+                    const size_t ib = hit->tri;
+                    if (ib == cur_tri) break;
                     const geom::Vec3d nb = mesh.normals[ib];
-                    if (!(geom::dot(nb, d1) < 0.0)) continue;
+                    if (!(geom::dot(nb, d_in) < 0.0)) break;
                     const geom::Vec3d cb = mesh_centroids[ib];
-                    const geom::Vec3d d2 = reflect_d(d1, nb);
-                    const auto hit2 = ray_bvh(bvh, mesh, cb, d2, tmin, uint32_t(ib));
-                    if (!hit2) continue;
-                    const size_t ic = hit2->tri;
-                    if (ic == ib) continue;
-                    const geom::Vec3d nc = mesh.normals[ic];
-                    if (!(geom::dot(nc, d2) < 0.0)) continue;
-                    const geom::Vec3d cc = mesh_centroids[ic];
-                    if (!(geom::dot(reflect_d(d2, nc), r) > 1.0 - 1e-9)) continue;
-                    const auto exit = ray_bvh(bvh, mesh, cc, r, tmin, uint32_t(ic));
-                    if (exit && exit->t < scene) continue;
-                    ++chains_fired;
-                    D refl_scale{1.0, 0.0};
-                    if (use_material) {
-                        refl_scale = calc_refl(ia, std::abs(geom::dot(na, s))) *
-                                     calc_refl(ib, std::abs(geom::dot(nb, d1))) *
-                                     calc_refl(ic, std::abs(geom::dot(nc, d2)));
+                    path_len += geom::dot(d_in, cb - cur_c);
+                    const geom::Vec3d d_next = reflect_d(d_in, nb);
+
+                    WallType wall_b = WallType::Pec;
+                    D rte_b{-1.0, 0.0}, rtm_b{1.0, 0.0};
+                    eval_refl_te_tm(ib, std::abs(geom::dot(nb, d_in)), wall_b, rte_b, rtm_b);
+
+                    if (geom::dot(d_next, r) > 1.0 - 1e-9) {
+                        const auto exit = ray_bvh(bvh, mesh, cb, r, tmin, uint32_t(ib));
+                        if (!exit || !(exit->t < scene)) {
+                            ++chains_fired;
+                            const D path = std::exp(D(0.0, -kd * path_len));
+                            if (wall_b == WallType::Pec) {
+                                const D amp = D(0.0, 1.0) * kd * eta_d / (4.0 * std::numbers::pi) *
+                                              static_cast<double>(mesh.areas[ib]) *
+                                              std::exp(D(0.0, kd * geom::dot(r, cb - phase_ref)));
+                                for (int tx = 0; tx < 2; ++tx) {
+                                    D3 hb = cross3(d_in, e_cur[tx]);
+                                    for (auto& c : hb) c *= path / eta_d;
+                                    const D3 jb0 = cross3(nb, hb);
+                                    const D3 jb{2.0 * jb0[0], 2.0 * jb0[1], 2.0 * jb0[2]};
+                                    const D3 t1 = cross3(r, jb);
+                                    const D3 t2 = cross3(r, t1);
+                                    for (int i = 0; i < 3; ++i)
+                                        f_tx[tx][i] +=
+                                            C(static_cast<Real>((amp * t2[i]).real() * e0_d),
+                                              static_cast<Real>((amp * t2[i]).imag() * e0_d));
+                                }
+                            } else {
+                                geom::Vec3d e_te, tm_inc, tm_ref;
+                                basis_for_hit(nb, d_in, d_next, e_te, tm_inc, tm_ref);
+                                const geom::Vec3d cb_rel = cb - phase_ref;
+                                const double area_b = static_cast<double>(mesh.areas[ib]);
+                                for (int tx = 0; tx < 2; ++tx) {
+                                    const D3 e_inc = {e_cur[tx][0] * path,
+                                                      e_cur[tx][1] * path,
+                                                      e_cur[tx][2] * path};
+                                    const D3 df = material_facet_field(
+                                        nb, d_in, r, e_te, tm_inc, d_next, tm_ref, e_inc,
+                                        kd, eta_d, area_b, cb_rel, rte_b, rtm_b);
+                                    for (int i = 0; i < 3; ++i)
+                                        f_tx[tx][i] +=
+                                            C(static_cast<Real>(df[i].real() * e0_d),
+                                              static_cast<Real>(df[i].imag() * e0_d));
+                                }
+                            }
+                        }
+                        break;
                     }
-                    const D epath =
-                        std::exp(D(0.0, -kd * (geom::dot(s, ca - phase_ref) +
-                                               geom::dot(d1, cb - ca) +
-                                               geom::dot(d2, cc - cb))));
-                    const D amp =
-                        D(0.0, 1.0) * kd * eta_d / (4.0 * std::numbers::pi) *
-                        static_cast<double>(mesh.areas[ic]) *
-                        std::exp(D(0.0, kd * geom::dot(r, cc - phase_ref))) * refl_scale;
-                    for (int tx = 0; tx < 2; ++tx) {
-                        const D3 ein = {tx_e[tx].x / e0_d, tx_e[tx].y / e0_d,
-                                        tx_e[tx].z / e0_d};
-                        const D3 e2 = reflect_e(reflect_e(ein, na), nb);
-                        D3 hc = cross3(d2, e2);
-                        for (auto& c : hc) c *= epath / eta_d;
-                        const D3 jc0 = cross3(nc, hc);
-                        const D3 jc{2.0 * jc0[0], 2.0 * jc0[1], 2.0 * jc0[2]};
-                        const D3 t1 = cross3(r, jc);
-                        const D3 t2 = cross3(r, t1);
-                        for (int i = 0; i < 3; ++i)
-                            f_tx[tx][i] +=
-                                C(static_cast<Real>((amp * t2[i]).real() * e0_d),
-                                  static_cast<Real>((amp * t2[i]).imag() * e0_d));
+
+                    if (bounce < go.max_bounces) {
+                        for (int tx = 0; tx < 2; ++tx)
+                            e_cur[tx] = reflect_e_pol(e_cur[tx], nb, d_in, d_next, wall_b, rte_b, rtm_b);
+                        cur_tri = ib;
+                        cur_c = cb;
+                        d_in = d_next;
                     }
                 }
             }
@@ -761,8 +787,8 @@ PoResult solve_backend(const NormalizedMesh& mesh, const SamplePlan& plan,
         if (fringe.edges == nullptr)
             throw std::invalid_argument("fringe correction enabled without an edge model");
     }
-    if (go.max_bounces < 1 || go.max_bounces > 3)
-        throw std::invalid_argument("max_bounces must be 1, 2, or 3");
+    if (go.max_bounces < 1 || go.max_bounces > 8)
+        throw std::invalid_argument("max_bounces must be between 1 and 8");
     bool any_non_pec = false;
     if (material.enabled) {
         if (!material.facet_material_indices.empty()) {

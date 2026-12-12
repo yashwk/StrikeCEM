@@ -208,7 +208,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "max_bounces": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "Coherent bounce limit handled by the Physical Optics engine."}
+            "max_bounces": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1, "description": "Coherent bounce limit handled by the Physical Optics engine."}
           }
         },
         "po_options": {
@@ -219,7 +219,7 @@
             "illumination_model": {"const": "hard", "default": "hard"},
             "curvature_correction": {"type": "boolean", "default": false},
             "shadowing": {"type": "boolean", "default": false},
-            "max_bounces": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1}
+            "max_bounces": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1}
           }
         }
       }
